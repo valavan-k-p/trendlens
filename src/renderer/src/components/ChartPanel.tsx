@@ -65,6 +65,7 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
   const seriesRefs = useRef<ISeriesApi<never>[]>([]);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const keyRef = useRef<string>('');
+  const lowerRef = useRef<Settings['lowerPane']>(lowerPane);
   const [legend, setLegend] = useState<Legend | null>(null);
 
   // Create the chart once.
@@ -95,7 +96,17 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
     });
 
     const key = series ? `${series.meta.symbol}:${series.timeframe}` : '';
-    const keepRange: LogicalRange | null = key && key === keyRef.current ? chart.timeScale().getVisibleLogicalRange() : null;
+    const sameChart = !!key && key === keyRef.current;
+    const keepRange: LogicalRange | null = sameChart ? chart.timeScale().getVisibleLogicalRange() : null;
+    // A price axis the user dragged or zoomed (auto-scale off) keeps that range across live redraws.
+    // The lower pane's axis is kept only while the same indicator stays there.
+    const keepPrice = sameChart
+      ? chart.panes().map((_, i) => {
+          if (i > 0 && lowerPane !== lowerRef.current) return null;
+          const ps = chart.priceScale('right', i);
+          return ps.options().autoScale ? null : ps.getVisibleRange();
+        })
+      : [];
     markersRef.current?.detach();
     markersRef.current = null;
     for (const s of seriesRefs.current) chart.removeSeries(s);
@@ -105,6 +116,7 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
     if (!series || !series.candles.length) {
       setLegend(null);
       keyRef.current = key;
+      lowerRef.current = lowerPane;
       return;
     }
 
@@ -234,7 +246,15 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
 
     if (keepRange) chart.timeScale().setVisibleLogicalRange(keepRange);
     else chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, c.length - 160), to: c.length + 5 });
+    const paneCount = chart.panes().length;
+    keepPrice.forEach((r, i) => {
+      if (!r || i >= paneCount) return;
+      const ps = chart.priceScale('right', i);
+      ps.setAutoScale(false);
+      ps.setVisibleRange(r);
+    });
     keyRef.current = key;
+    lowerRef.current = lowerPane;
 
     const lastBar = c[c.length - 1];
     const prevBar = c[c.length - 2] ?? lastBar;

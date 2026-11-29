@@ -99,7 +99,7 @@ describe('MT4 file names and catalog', () => {
   });
 
   it('describes known instruments and option strikes', () => {
-    expect(describeMt4Symbol('MCRUDEOIL')).toBe('MCX Crude Oil');
+    expect(describeMt4Symbol('MCRUDEOIL')).toBe('MCX Crude Oil futures (rolling)');
     expect(describeMt4Symbol('BNC_61900')).toBe('BANKNIFTY call 61900');
     expect(describeMt4Symbol('NFW_P_25500')).toBe('NIFTY weekly put 25500');
   });

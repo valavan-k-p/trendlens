@@ -40,6 +40,20 @@ export interface SymbolInfo {
   assetClass: AssetClass;
   provider: ProviderId;
   currency?: string;
+  /** Spot index or future of a market (MT4), used to offer the other contracts of that market. */
+  contract?: ContractInfo;
+}
+
+export type ContractKind = 'spot' | 'futures';
+
+export interface ContractInfo {
+  /** Market name shared by its spot index and futures, e.g. NIFTY, CRUDEOIL. */
+  root: string;
+  kind: ContractKind;
+  /** Expiry as the broker writes it, e.g. 29-Dec-2026. */
+  expiry?: string;
+  /** A continuous (rolling) futures series rather than one contract. */
+  rolling?: boolean;
 }
 
 export type ProviderId = 'mt4' | 'yahoo' | 'binance' | 'csv';

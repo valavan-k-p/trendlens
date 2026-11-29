@@ -28,7 +28,7 @@ function writeJson(name: string, value: unknown): void {
 
 export const DEFAULT_SETTINGS: Omit<Settings, 'hasApiKey' | 'savedKeys' | 'optionKeys'> = {
   theme: 'dark',
-  defaultSymbol: { symbol: 'NIFTY', name: 'NIFTY 50 index', exchange: 'MT4', assetClass: 'index', provider: 'mt4' },
+  defaultSymbol: { symbol: 'NIFTY', name: 'NIFTY futures', exchange: 'MT4', assetClass: 'index', provider: 'mt4' },
   defaultTimeframe: '15m',
   refreshSeconds: 30,
   dataSource: 'mt4',

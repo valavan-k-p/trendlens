@@ -82,6 +82,12 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .analyzer { display: grid; grid-template-columns: 1fr 420px; height: 100%; min-height: 0; }
 .chart-col { display: grid; grid-template-rows: auto auto 1fr; min-width: 0; min-height: 0; border-right: 1px solid var(--border); }
 .side-col { overflow-y: auto; background: var(--bg-2); min-height: 0; }
+.analyzer.chart-only { grid-template-columns: 1fr; }
+.analyzer.chart-only .chart-col { border-right: 0; }
+.side-col[hidden] { display: none; }
+.chart-only-btn { margin-left: auto; }
+.contract-group button { font-weight: 600; }
+.contract-group button:disabled { opacity: 0.4; cursor: default; }
 
 .workflow { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .step { display: flex; align-items: center; gap: 8px; }

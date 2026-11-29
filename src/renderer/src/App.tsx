@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AnalysisReport } from '@core/analysis/types';
 import { MIN_BARS } from '@core/analysis/engine';
 import { looksLikeBinancePair } from '@core/data';
+import { relatedContracts } from '@core/data/mt4';
 import { formatPct, formatPrice } from '@core/format';
 import { TIMEFRAMES, type Quote, type Series, type SymbolInfo, type Timeframe } from '@core/types';
 import type { HistoryEntry, Settings, WatchItem } from '../../shared/api';
@@ -52,6 +53,9 @@ export function App() {
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
   const [mt4Symbols, setMt4Symbols] = useState<SymbolInfo[]>([]);
   const [now, setNow] = useState(Date.now());
+  // Chart only: hides the analysis panel so the chart uses the full width (remembered).
+  const [chartOnly, setChartOnly] = useState(() => localStorage.getItem('trendlens.chartOnly') === '1');
+  useEffect(() => localStorage.setItem('trendlens.chartOnly', chartOnly ? '1' : '0'), [chartOnly]);
   const searchRef = useRef<SymbolSearchHandle>(null);
   const captureRef = useRef<(() => HTMLCanvasElement | null) | null>(null);
   const loadSeq = useRef(0);
@@ -215,6 +219,13 @@ export function App() {
     setView('analyzer');
   }, []);
 
+  // Spot index and futures of the same market that MT4 has, for the Spot / Futures switch.
+  const contracts = useMemo(() => {
+    if (symbol?.provider !== 'mt4') return [];
+    const cur = mt4Symbols.find((m) => m.symbol.toUpperCase() === symbol.symbol.toUpperCase()) ?? symbol;
+    return relatedContracts(cur, mt4Symbols);
+  }, [symbol, mt4Symbols]);
+
   const importCsv = useCallback(async () => {
     try {
       const s = await window.trendlens.importCsv();
@@ -338,7 +349,7 @@ export function App() {
 
       <main className="main">
         {view === 'analyzer' && (
-          <div className="analyzer">
+          <div className={`analyzer${chartOnly ? ' chart-only' : ''}`}>
             <section className="chart-col">
               <div className="workflow">
                 <span className="step">
@@ -355,6 +366,19 @@ export function App() {
                     <span>{series?.meta.name ?? symbol?.name}{series?.meta.exchange ? ` · ${series.meta.exchange}` : ''}{series?.meta.currency ? ` · ${series.meta.currency}` : ''}</span>
                   </span>
                 </span>
+                {contracts.length > 1 && (
+                  <div className="tf-group contract-group" title="Switch between the spot index and its futures">
+                    {contracts.map((c) => {
+                      const info = mt4Symbols.find((m) => m.symbol === c.symbol);
+                      const active = c.symbol.toUpperCase() === symbol?.symbol.toUpperCase();
+                      return (
+                        <button key={c.symbol} className={active ? 'active' : ''} disabled={!info} onClick={() => info && !active && openSymbol(info)} title={info?.name ?? c.symbol}>
+                          {c.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
                 {last && (
                   <span className="step" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 0 }}>
                     <span className="price">{formatPrice(headPrice)}</span>
@@ -385,6 +409,9 @@ export function App() {
                     )}
                   </button>
                 </span>
+                <button className="btn btn-sm chart-only-btn" onClick={() => setChartOnly((v) => !v)} title={chartOnly ? 'Show the analysis panel again' : 'Hide the analysis panel and use the full width for the chart'}>
+                  {chartOnly ? '⤡ Show panel' : '⤢ Chart only'}
+                </button>
               </div>
               <div className="toolbar">
                 {(
@@ -417,7 +444,7 @@ export function App() {
               <ChartPanel series={series} report={report} indicators={ind} lowerPane={settings.lowerPane} theme={settings.theme} loading={loading} error={error} captureRef={captureRef} />
             </section>
 
-            <aside className="side-col">
+            <aside className="side-col" hidden={chartOnly}>
               {stage >= 0 && stage < STAGES.length && (
                 <div className="report">
                   <div className="card">

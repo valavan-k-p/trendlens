@@ -10,7 +10,7 @@
  * Bar times are the broker's server time written as if it were UTC, so they are
  * already "exchange-local" and need no display shift.
  */
-import type { Candle, Timeframe } from '../types';
+import type { Candle, ContractInfo, ContractKind, Timeframe } from '../types';
 
 export const HST_HEADER = 148;
 
@@ -197,18 +197,26 @@ export function pickBestSource<T extends { period: number; candles: Candle[] }>(
   return richest;
 }
 
-/** Human description of an MT4 symbol, e.g. option strikes. */
-export function describeMt4Symbol(symbol: string): string {
+/**
+ * Human description of an MT4 symbol, e.g. option strikes. `brokerDescription` is the broker's own
+ * text (sent by TrendLensFeed, e.g. "NIFTY Fut | Exp 29-Dec-2026") and wins when present.
+ */
+export function describeMt4Symbol(symbol: string, brokerDescription?: string): string {
+  if (brokerDescription?.trim()) return brokerDescription.trim().replace(/\s*\|\s*/g, ' · ');
   const opt = /^(.*?)_?(C|P)?_(\d+)$/.exec(symbol);
   const known: Record<string, string> = {
-    NIFTY: 'NIFTY 50 index',
-    'NIFTY#': 'NIFTY futures',
-    BANKNIFTY: 'NIFTY BANK index',
-    SENSEX: 'S&P BSE SENSEX',
+    // Omega-MT4: a trailing # is the spot index; the plain name is the near-month future.
+    NIFTY: 'NIFTY futures',
+    'NIFTY#': 'NIFTY 50 spot index',
+    BANKNIFTY: 'BANKNIFTY futures',
+    'BANKNIFTY#': 'NIFTY BANK spot index',
+    FINNIFTY: 'FINNIFTY futures',
+    'FINNIFTY#': 'FINNIFTY spot index',
+    SENSEX: 'SENSEX spot index',
     'SENSEX-FUT': 'SENSEX futures',
-    MCRUDEOIL: 'MCX Crude Oil',
-    MCRO: 'MCX Crude Oil (contract)',
-    MNAG: 'MCX Natural Gas',
+    MCRUDEOIL: 'MCX Crude Oil futures (rolling)',
+    MCRO: 'MCX Crude Oil futures (contract)',
+    MNAG: 'MCX Natural Gas futures',
     XAUUSD: 'Gold spot',
     XAGUSD: 'Silver spot',
     USOIL: 'WTI crude oil',
@@ -221,4 +229,76 @@ export function describeMt4Symbol(symbol: string): string {
     if (families[fam]) return `${families[fam]} ${symbol.match(/_(\d+)$/)![1]}`;
   }
   return symbol;
+}
+
+const FUTURE_ROOTS: Record<string, string> = {
+  NIFTY: 'NIFTY',
+  BANKNIFTY: 'BANKNIFTY',
+  FINNIFTY: 'FINNIFTY',
+  'SENSEX-FUT': 'SENSEX',
+  MCRO: 'CRUDEOIL',
+  MCRUDEOIL: 'CRUDEOIL',
+  MNAG: 'NATURALGAS',
+};
+const SPOT_ROOTS: Record<string, string> = { SENSEX: 'SENSEX' };
+
+/**
+ * Which market an MT4 symbol tracks and whether it is the spot index or a future, so the chart can
+ * offer the other contracts of the same market. Uses the broker's description when there is one
+ * ("NIFTY Spot Index", "CRUDEOIL MCX Fut | Exp 18-Dec-2026"), otherwise Omega-MT4's naming.
+ */
+export function contractInfo(symbol: string, brokerDescription?: string): ContractInfo | undefined {
+  const sym = symbol.toUpperCase();
+  const d = brokerDescription?.trim() ?? '';
+  const root = (d.split(/\s+/)[0] ?? '').toUpperCase();
+  if (d && root) {
+    if (/\bspot\b/i.test(d)) return { root, kind: 'spot' };
+    if (/\bfut/i.test(d)) {
+      const exp = /\bexp\.?\s*([0-9]{1,2}-[A-Za-z]{3}-[0-9]{2,4})/i.exec(d)?.[1];
+      return { root, kind: 'futures', expiry: exp };
+    }
+  }
+  if (/_\d+$/.test(sym)) return undefined; // option strike
+  if (sym.endsWith('#') && sym.length > 1) return { root: sym.slice(0, -1), kind: 'spot' };
+  if (SPOT_ROOTS[sym]) return { root: SPOT_ROOTS[sym], kind: 'spot' };
+  if (FUTURE_ROOTS[sym]) return { root: FUTURE_ROOTS[sym], kind: 'futures', rolling: sym === 'MCRUDEOIL' || undefined };
+  return undefined;
+}
+
+const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+function expiryKey(e?: string): number {
+  const m = e && /^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})$/.exec(e);
+  if (!m) return Number.MAX_SAFE_INTEGER;
+  const y = Number(m[3]) < 100 ? 2000 + Number(m[3]) : Number(m[3]);
+  return y * 10000 + (MONTHS.indexOf(m[2].toUpperCase()) + 1) * 100 + Number(m[1]);
+}
+
+export interface RelatedContract {
+  symbol: string;
+  /** Short button text: "Spot", "Fut 29-Dec", "Fut (rolling)". */
+  label: string;
+  kind: ContractKind;
+}
+
+/**
+ * The spot index and every future of the same market among `symbols`: spot first, then futures by
+ * expiry. Empty when there is nothing to switch to.
+ */
+export function relatedContracts(current: { symbol: string; contract?: ContractInfo }, symbols: { symbol: string; contract?: ContractInfo }[]): RelatedContract[] {
+  const root = current.contract?.root;
+  if (!root) return [];
+  const seen = new Set<string>();
+  const same = symbols.filter((s) => s.contract?.root === root && !seen.has(s.symbol.toUpperCase()) && seen.add(s.symbol.toUpperCase()));
+  if (!same.some((s) => s.symbol.toUpperCase() === current.symbol.toUpperCase())) same.push(current);
+  if (same.length < 2) return [];
+  const futures = same.filter((s) => s.contract!.kind === 'futures');
+  const out: RelatedContract[] = same.filter((s) => s.contract!.kind === 'spot').map((s) => ({ symbol: s.symbol, label: 'Spot', kind: 'spot' }));
+  futures
+    .sort((a, b) => expiryKey(a.contract!.expiry) - expiryKey(b.contract!.expiry) || Number(!!a.contract!.rolling) - Number(!!b.contract!.rolling))
+    .forEach((s) => {
+      const c = s.contract!;
+      const label = c.expiry ? `Fut ${c.expiry.replace(/-\d{2,4}$/, '')}` : c.rolling ? 'Fut (rolling)' : futures.length > 1 ? `Fut ${s.symbol}` : 'Futures';
+      out.push({ symbol: s.symbol, label, kind: 'futures' });
+    });
+  return out;
 }

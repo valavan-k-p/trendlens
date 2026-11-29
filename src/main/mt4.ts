@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import {
   buildCatalog,
   candidatePeriods,
+  contractInfo,
   describeMt4Symbol,
   HST_HEADER,
   MT4_PERIODS,
@@ -47,6 +48,29 @@ export interface Mt4Status {
 }
 
 const LIVE_SERVER = 'MarketDataExporter';
+
+/**
+ * The broker's own descriptions of the spot indices and futures ("NIFTY Fut | Exp 29-Dec-2026"),
+ * which TrendLensFeed sends with the option prices. Re-read at most every 30 s.
+ */
+let brokerDesc: { at: number; map: Map<string, string> } = { at: 0, map: new Map() };
+function brokerDescriptions(): Map<string, string> {
+  if (Date.now() - brokerDesc.at < 30_000) return brokerDesc.map;
+  const map = new Map<string, string>();
+  try {
+    const f = join(process.env.APPDATA ?? '', 'MetaQuotes', 'Terminal', 'Common', 'Files', 'TrendLens', 'options.json');
+    if (existsSync(f)) {
+      const j = JSON.parse(readFileSync(f, 'utf8')) as { underlyings?: { s?: unknown; d?: unknown }[] };
+      for (const u of j.underlyings ?? []) if (typeof u.s === 'string' && typeof u.d === 'string' && u.d.trim()) map.set(u.s.toUpperCase(), u.d);
+    }
+  } catch {
+    return brokerDesc.map; // caught mid-write: keep the last good list
+  }
+  brokerDesc = { at: Date.now(), map };
+  return map;
+}
+const nameOf = (symbol: string) => describeMt4Symbol(symbol, brokerDescriptions().get(symbol.toUpperCase()));
+const contractOf = (symbol: string) => contractInfo(symbol, brokerDescriptions().get(symbol.toUpperCase()));
 
 let extraRoot: string | undefined;
 export function setMt4Folder(folder: string | undefined): void {
@@ -220,8 +244,9 @@ export function hasSymbol(symbol: string): boolean {
 function toInfo(s: Mt4Symbol): SymbolInfo {
   return {
     symbol: s.symbol,
-    name: describeMt4Symbol(s.symbol),
+    name: nameOf(s.symbol),
     exchange: `MT4 · ${s.server}`,
+    contract: contractOf(s.symbol),
     assetClass: /^M(CRUDEOIL|CRO|NAG)/i.test(s.symbol) || /OIL|XAU|XAG/i.test(s.symbol) ? 'commodity' : /USD|EUR|GBP|JPY/i.test(s.symbol) ? 'forex' : s.kind === 'option' ? 'other' : 'index',
     provider: 'mt4',
   };
@@ -233,7 +258,7 @@ export function search(query: string, max = 12): SymbolInfo[] {
   const words = query.trim().toUpperCase().split(/\s+/).filter(Boolean);
   const scored = catalog
     .map((s) => {
-      const name = describeMt4Symbol(s.symbol).toUpperCase();
+      const name = nameOf(s.symbol).toUpperCase();
       const sym = s.symbol.toUpperCase();
       let score = -1;
       if (sym === q) score = 0;
@@ -304,7 +329,7 @@ export function getSeries(symbol: string, tf: Timeframe): Series {
     candles,
     meta: {
       symbol: s.symbol,
-      name: describeMt4Symbol(s.symbol),
+      name: nameOf(s.symbol),
       exchange: `MT4 · ${s.server}`,
       timezone: best.live ? 'Broker server time · live' : 'Broker server time',
       gmtOffset: 0,
@@ -342,7 +367,7 @@ export function getQuotes(syms: string[]): Quote[] {
       const change = Number.isFinite(prevClose) ? price - prevClose : 0;
       out.push({
         symbol: s.symbol,
-        name: describeMt4Symbol(s.symbol),
+        name: nameOf(s.symbol),
         price,
         previousClose: prevClose,
         change,
