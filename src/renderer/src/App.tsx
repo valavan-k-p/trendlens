@@ -78,6 +78,11 @@ export function App() {
     if (settings) document.documentElement.dataset.theme = settings.theme;
   }, [settings?.theme]);
 
+  // Re-read the saved settings whenever the Settings dialog opens, so it always shows what is on disk.
+  useEffect(() => {
+    if (dialog === 'settings') void window.trendlens.getSettings().then(setSettings);
+  }, [dialog]);
+
   // MT4 instrument list (re-scanned periodically so newly opened MT4 charts appear).
   useEffect(() => {
     const load = () => void window.trendlens.mt4Instruments().then(setMt4Symbols).catch(() => setMt4Symbols([]));
@@ -548,7 +553,7 @@ export function App() {
         <span>Educational use only · not investment advice</span>
       </footer>
 
-      {dialog === 'settings' && <SettingsDialog settings={settings} onClose={() => setDialog(null)} onSaved={setSettings} />}
+      {dialog === 'settings' && <SettingsDialog key={`${settings.aiProvider}:${settings.savedKeys.join()}:${(settings.aiFallback ?? []).join()}`} settings={settings} onClose={() => setDialog(null)} onSaved={setSettings} />}
       {dialog === 'help' && <HelpDialog onClose={() => setDialog(null)} />}
       {toast && <div className={`toast ${toast.error ? 'error' : ''}`}>{toast.msg}</div>}
     </div>

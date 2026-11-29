@@ -90,9 +90,47 @@ interface StoredSettings extends Partial<Omit<Settings, 'hasApiKey' | 'savedKeys
   aiModel?: string;
 }
 
+/** The last settings read from disk successfully. */
+let lastGood: StoredSettings | undefined;
+
+const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Reads settings.json. A file that is briefly locked (antivirus scan, backup tool) or caught mid-write
+ * is retried, then the last good copy or settings.bak.json is used, so the saved keys never look
+ * missing. Throws only when there is no readable copy at all, so nothing overwrites the file blind.
+ */
+function readSettingsFile(): StoredSettings {
+  const p = file('settings.json');
+  for (let i = 0; i < 6; i++) {
+    try {
+      if (!existsSync(p)) return lastGood ? structuredClone(lastGood) : {}; // first run
+      const v = JSON.parse(readFileSync(p, 'utf8')) as unknown;
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        lastGood = v as StoredSettings;
+        return structuredClone(lastGood);
+      }
+      break; // valid JSON but not settings: treat as damaged
+    } catch {
+      pause(50);
+    }
+  }
+  if (lastGood) return structuredClone(lastGood);
+  const bak = readJson<StoredSettings | null>('settings.bak.json', null);
+  if (bak && typeof bak === 'object' && !Array.isArray(bak)) return bak;
+  throw new Error(`TrendLens could not read its settings file (${p}). Nothing was saved, so your API keys are untouched. Close and reopen TrendLens.`);
+}
+
+/** Writes settings.json and a copy in settings.bak.json. */
+function writeSettings(value: StoredSettings): void {
+  writeJson('settings.bak.json', value);
+  writeJson('settings.json', value);
+  lastGood = structuredClone(value);
+}
+
 /** Reads settings.json, moving the v1.0 single Anthropic key/model into the per-provider fields. */
 function readStored(): StoredSettings {
-  const s = readJson<StoredSettings>('settings.json', {});
+  const s = readSettingsFile();
   if (s.encryptedApiKey) {
     s.encryptedApiKeys = { anthropic: s.encryptedApiKey, ...(s.encryptedApiKeys ?? {}) };
     delete s.encryptedApiKey;
@@ -105,7 +143,13 @@ function readStored(): StoredSettings {
 }
 
 export function getSettings(): Settings {
-  const { encryptedApiKeys = {}, encryptedSecrets = {}, ...rest } = readStored();
+  let stored: StoredSettings;
+  try {
+    stored = readStored();
+  } catch {
+    stored = {}; // shows defaults; saving stays blocked until the file can be read
+  }
+  const { encryptedApiKeys = {}, encryptedSecrets = {}, ...rest } = stored;
   const s = {
     ...DEFAULT_SETTINGS,
     ...rest,
@@ -125,7 +169,7 @@ export function getSettings(): Settings {
 export function saveSettings(patch: Partial<Settings>): Settings {
   const stored = readStored();
   const { hasApiKey: _a, savedKeys: _b, optionKeys: _c, ...clean } = patch;
-  writeJson('settings.json', { ...stored, ...clean });
+  writeSettings({ ...stored, ...clean });
   return getSettings();
 }
 
@@ -141,7 +185,7 @@ export function setApiKey(provider: AiProviderId, key: string | null): Settings 
     delete keys[provider];
   }
   stored.encryptedApiKeys = keys;
-  writeJson('settings.json', stored);
+  writeSettings(stored);
   return getSettings();
 }
 
@@ -164,7 +208,7 @@ export function setSecret(name: string, value: string | null): void {
     secrets[name] = safeStorage.encryptString(value.trim()).toString('base64');
   } else delete secrets[name];
   stored.encryptedSecrets = secrets;
-  writeJson('settings.json', stored);
+  writeSettings(stored);
 }
 
 export function getSecret(name: string): string | undefined {
