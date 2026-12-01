@@ -10,9 +10,11 @@ import { AI_PROVIDERS, fallbackChain, isImageUnsupported, isTransientStatus, mod
 import { GEMINI_BASE, geminiBody, geminiUrl, isSearchUnavailable, parseGemini, withoutOptional, withoutSearch, type GeminiOptions } from '@core/ai/gemini';
 import { tokenCost, type CallUsage, type UsageKind } from '@core/ai/usage';
 import { NEWS_SYSTEM, SIGNAL_SYSTEM, parseSignal, trimHistory, type ChatTurn } from '@core/ai/trading';
+import { OVERNIGHT_SYSTEM, parseOvernight } from '@core/ai/overnight';
 import type { AiCallUsage, AiChatRequest, AiChatResult, AiSignalRequest, AiSignalResult } from '../shared/api';
 import { recordUsage } from './ai-usage';
 import { newsFor } from './news';
+import { chartFor, type ChartPack } from './ai-chart';
 import { HttpError, baseUrlFor, claudeError, headers, request } from './ai';
 import { getApiKey, getSettings } from './store';
 
@@ -228,12 +230,12 @@ export async function aiSignal(req: AiSignalRequest): Promise<AiSignalResult> {
   const pack = req.news ? await newsFor({ symbol: req.symbol, max: 15 }).catch(() => undefined) : undefined;
   const context = pack?.block ? `${req.context}\n${pack.block}` : req.context;
   const turn: ChatTurn = { role: 'user', text: context, imageBase64: req.imageBase64, mediaType: req.mediaType };
-  const { a, t, note: fbNote } = await withFallback((x) => callTarget(x, SIGNAL_SYSTEM, [turn], { json: true, search: false, maxTokens: SIGNAL_MAX_TOKENS }));
+  const { a, t, note: fbNote } = await withFallback((x) => callTarget(x, req.kind === 'overnight' ? OVERNIGHT_SYSTEM : SIGNAL_SYSTEM, [turn], { json: true, search: false, maxTokens: SIGNAL_MAX_TOKENS }));
   const provider = t.provider;
   const usage = account(provider, 'signal', a);
   const newsNote = req.news ? (pack?.items.length ? `${pack.items.length} free headlines (${pack.label})` : 'no recent headlines found') + (pack?.failed.length ? `; feeds unavailable: ${pack.failed.join(', ')}` : '') : '';
   const note = [fbNote, a.note, newsNote].filter(Boolean).join(' · ');
-  return { signal: parseSignal(a.text), raw: a.text.slice(0, 600), model: a.model, provider: AI_PROVIDERS[provider].name, tokens: a.tokens, usage, note: note || undefined, headlines: pack?.items.length };
+  return { signal: parseSignal(a.text), overnight: req.kind === 'overnight' ? parseOvernight(a.text) : undefined, raw: a.text.slice(0, 600), model: a.model, provider: AI_PROVIDERS[provider].name, tokens: a.tokens, usage, note: note || undefined, headlines: pack?.items.length };
 }
 
 /** News / market assistant turn, with live web search where the provider supports it. */
@@ -243,8 +245,16 @@ export async function aiChat(req: AiChatRequest): Promise<AiChatResult> {
   const mode = req.newsMode ?? 'rss';
   // Free RSS headlines for the question's topic go into the last turn (only that turn, to save tokens).
   const last = turns[turns.length - 1];
-  const pack = mode !== 'off' ? await newsFor({ question: last.text, symbol: req.symbol, max: 18 }).catch(() => undefined) : undefined;
-  if (pack?.block) turns[turns.length - 1] = { ...last, text: `${last.text}\n\n${pack.block}` };
+  const pack = mode !== 'off' ? await newsFor({ question: last.text, symbol: req.symbol, max: 10 }).catch(() => undefined) : undefined;
+  // Live MT4 chart analysis of the market the question is about (or the chart on screen).
+  let chart: ChartPack | undefined;
+  try {
+    chart = chartFor(last.text, req.symbol);
+  } catch {
+    chart = undefined;
+  }
+  const extra = [chart?.block, pack?.block].filter(Boolean).join('\n\n');
+  if (extra) turns[turns.length - 1] = { ...last, text: `${last.text}\n\n${extra}` };
   const search = mode === 'search';
   const { a, t, note: fbNote } = await withFallback((x) => callTarget(x, NEWS_SYSTEM, turns, { search, maxTokens: CHAT_MAX_TOKENS }));
   const provider = t.provider;
@@ -252,6 +262,7 @@ export async function aiChat(req: AiChatRequest): Promise<AiChatResult> {
   const note = [
     fbNote,
     a.note,
+    chart ? `chart: ${chart.label}` : 'no MT4 chart for this question',
     mode !== 'off' ? (pack?.items.length ? `${pack.items.length} free headlines (${pack.label})` : 'no recent headlines found') + (pack?.failed.length ? `; feeds unavailable: ${pack.failed.join(', ')}` : '') : '',
     search && !searchable ? `${AI_PROVIDERS[provider].name} has no web search here; free headlines only.` : '',
   ]
@@ -261,5 +272,5 @@ export async function aiChat(req: AiChatRequest): Promise<AiChatResult> {
   // Sources: the provider's search citations first, then the headlines that were sent.
   const seen = new Set(a.sources.map((s) => s.url));
   const rss = (pack?.items ?? []).filter((h) => !seen.has(h.link)).map((h) => ({ title: `${h.source}: ${h.title}`, url: h.link }));
-  return { text: a.text || 'No answer was returned.', sources: [...a.sources, ...rss].slice(0, 10), model: a.model, provider: AI_PROVIDERS[provider].name, searched: a.searched, tokens: a.tokens, usage, note: note || undefined };
+  return { text: a.text || 'No answer was returned.', sources: [...a.sources, ...rss].slice(0, 5), model: a.model, provider: AI_PROVIDERS[provider].name, searched: a.searched, tokens: a.tokens, usage, note: note || undefined };
 }

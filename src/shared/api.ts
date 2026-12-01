@@ -1,12 +1,19 @@
 /** IPC contract between the renderer and the Electron main process. */
 import type { AiProviderId } from '@core/ai/providers';
 import type { ChatTurn, TradeSignal } from '@core/ai/trading';
+import type { OvernightView } from '@core/ai/overnight';
 import type { CallUsage, UsageSummary } from '@core/ai/usage';
 import type { OptionSnapshot } from '@core/options/option-snapshots';
 import type { ParsedOptionCsv } from '@core/options/providers/csv';
 import type { OptionChain, OptionExchange, OptionUnderlying } from '@core/options/types';
 import type { AnalysisReport } from '@core/analysis/types';
 import type { SeriesRequest } from '@core/data';
+import type { LiveTick } from '@core/data/mt4live';
+import type { AlertHit, PriceAlert } from '@core/alerts';
+import type { TradeStatus, TradeWatch } from '@core/trade-watch';
+import type { JournalTrade } from '@core/journal';
+import type { AiEntry, AutoEntrySettings, ScanTrigger } from '@core/ai-entries';
+import type { EntrySizing } from '@core/entry-size';
 import type { ProviderId, Quote, Series, SymbolInfo, Timeframe } from '@core/types';
 
 export interface WatchItem {
@@ -64,6 +71,10 @@ export interface Settings {
   optionSnapshotSeconds: number;
   /** Which option providers have credentials stored (values never reach the renderer). */
   optionKeys: Record<OptionDataProvider, boolean>;
+  /** Rupees made / lost per entry, used to set every AI target and stop-loss. */
+  entrySizing: EntrySizing;
+  /** Background AI scanner that notifies entries without pressing AI review. */
+  autoEntry: AutoEntrySettings;
 }
 
 export type OptionDataProvider = 'upstox' | 'dhan';
@@ -177,6 +188,8 @@ export interface AiSignalRequest {
   news?: boolean;
   /** Instrument on screen, for picking the news topic. */
   symbol?: string;
+  /** "overnight": next-day entry (expected open, no stop-loss / target) instead of an intraday signal. */
+  kind?: 'intraday' | 'overnight';
 }
 
 /** One call's usage and its estimated cost at paid-tier prices (undefined when the price is unknown). */
@@ -185,6 +198,8 @@ export type AiCallUsage = CallUsage & { cost?: number };
 export interface AiSignalResult {
   /** Undefined when the reply could not be read as a signal (see raw). */
   signal?: TradeSignal;
+  /** Next-day review: expected open, gap and confidence. */
+  overnight?: OvernightView;
   raw: string;
   model: string;
   provider: string;
@@ -235,6 +250,8 @@ export interface TrendLensApi {
   getQuotes(items: WatchItem[]): Promise<Quote[]>;
   mt4Status(): Promise<Mt4Status>;
   mt4Instruments(): Promise<SymbolInfo[]>;
+  /** Latest live price for the chart's last bar (MT4 heartbeat only; cheap enough to call every half second). */
+  mt4LiveTick(symbol: string, tf: Timeframe): Promise<LiveTick | null>;
   pickMt4Folder(): Promise<Settings>;
   installMt4Feed(): Promise<{ dataDir: string; experts: string; ok: boolean; error?: string }[]>;
   openMt4Experts(dataDir: string): Promise<void>;
@@ -264,6 +281,34 @@ export interface TrendLensApi {
   saveOptionSnapshot(s: OptionSnapshot): Promise<void>;
   saveText(defaultName: string, content: string): Promise<string | null>;
   openExternal(url: string): Promise<void>;
+  /** Breakout alerts on live MT4 prices (one per symbol). */
+  listAlerts(): Promise<PriceAlert[]>;
+  setAlert(a: { symbol: string; label: string; name?: string; above?: number; below?: number; note?: string; buffer?: number; source?: PriceAlert['source']; hours?: number }): Promise<PriceAlert>;
+  cancelAlert(idOrSymbol: string): Promise<void>;
+  onAlert(handler: (hit: AlertHit & { title: string; body: string }) => void): () => void;
+  /** Watches a taken trade's live premium for its stop-loss and target (one per chart symbol). */
+  watchTrade(t: TradeWatch & { aiNote?: string }): Promise<{ closed?: boolean }>;
+  /** AI entries (BUY CE / PE) from the scanner and AI reviews, newest first. */
+  listEntries(): Promise<AiEntry[]>;
+  addEntry(e: Omit<AiEntry, 'id' | 'status'>): Promise<AiEntry>;
+  setEntryStatus(id: string, status: AiEntry['status']): Promise<AiEntry[]>;
+  deleteEntry(id: string): Promise<AiEntry[]>;
+  onEntry(handler: (x: { entry: AiEntry; title: string; body: string }) => void): () => void;
+  onEntriesChanged(handler: () => void): () => void;
+  /** Main process timing for the scanner: a candle just closed, or the price moved fast. */
+  onAutoEntryTrigger(handler: (x: { symbol: string; reason: ScanTrigger; detail?: string }) => void): () => void;
+  /** The user clicked an entry notification. */
+  onEntryOpen(handler: (symbol: string) => void): () => void;
+  /** Trade journal: every trade taken, newest first. */
+  listJournal(): Promise<JournalTrade[]>;
+  updateJournal(id: string, patch: { exitPrice?: number | null; qty?: number | null; note?: string }): Promise<JournalTrade[]>;
+  deleteJournal(id: string): Promise<JournalTrade[]>;
+  unwatchTrade(symbol: string): Promise<void>;
+  tradeStatus(symbol: string): Promise<TradeStatus | null>;
+  /** Stop-loss / target hit; `closed`: the trade was closed at `exitPrice` (`silent`: closed at start-up, no new notification). */
+  onTradeHit(handler: (hit: { symbol: string; status: TradeStatus; title: string; body: string; closed?: boolean; exitPrice?: number; silent?: boolean }) => void): () => void;
+  /** The user clicked an alert notification for this symbol. */
+  onAlertOpen(handler: (symbol: string) => void): () => void;
   onMenu(handler: (action: string) => void): () => void;
 }
 

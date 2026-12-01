@@ -7,6 +7,7 @@ const api: TrendLensApi = {
   getQuotes: (items) => ipcRenderer.invoke('data:quotes', items),
   mt4Status: () => ipcRenderer.invoke('mt4:status'),
   mt4Instruments: () => ipcRenderer.invoke('mt4:instruments'),
+  mt4LiveTick: (symbol, tf) => ipcRenderer.invoke('mt4:liveTick', symbol, tf),
   pickMt4Folder: () => ipcRenderer.invoke('mt4:pickFolder'),
   installMt4Feed: () => ipcRenderer.invoke('mt4:installFeed'),
   openMt4Experts: (dataDir) => ipcRenderer.invoke('mt4:openExperts', dataDir),
@@ -39,6 +40,54 @@ const api: TrendLensApi = {
   saveOptionSnapshot: (s) => ipcRenderer.invoke('options:saveSnapshot', s),
   saveText: (name, content) => ipcRenderer.invoke('file:saveText', name, content),
   openExternal: (url) => ipcRenderer.invoke('shell:open', url),
+  listAlerts: () => ipcRenderer.invoke('alerts:list'),
+  setAlert: (a) => ipcRenderer.invoke('alerts:set', a),
+  cancelAlert: (idOrSymbol) => ipcRenderer.invoke('alerts:cancel', idOrSymbol),
+  onAlert: (handler) => {
+    const fn = (_e: unknown, hit: Parameters<typeof handler>[0]) => handler(hit);
+    ipcRenderer.on('alert:fired', fn);
+    return () => ipcRenderer.removeListener('alert:fired', fn);
+  },
+  watchTrade: (t) => ipcRenderer.invoke('trades:watch', t),
+  listEntries: () => ipcRenderer.invoke('entries:list'),
+  addEntry: (e) => ipcRenderer.invoke('entries:add', e),
+  setEntryStatus: (id, status) => ipcRenderer.invoke('entries:status', id, status),
+  deleteEntry: (id) => ipcRenderer.invoke('entries:delete', id),
+  onEntry: (handler) => {
+    const fn = (_e: unknown, x: Parameters<typeof handler>[0]) => handler(x);
+    ipcRenderer.on('entry:new', fn);
+    return () => ipcRenderer.removeListener('entry:new', fn);
+  },
+  onEntriesChanged: (handler) => {
+    const fn = () => handler();
+    ipcRenderer.on('entry:changed', fn);
+    return () => ipcRenderer.removeListener('entry:changed', fn);
+  },
+  onAutoEntryTrigger: (handler) => {
+    const fn = (_e: unknown, x: Parameters<typeof handler>[0]) => handler(x);
+    ipcRenderer.on('autoEntry:trigger', fn);
+    return () => ipcRenderer.removeListener('autoEntry:trigger', fn);
+  },
+  onEntryOpen: (handler) => {
+    const fn = (_e: unknown, symbol: string) => handler(symbol);
+    ipcRenderer.on('entry:open', fn);
+    return () => ipcRenderer.removeListener('entry:open', fn);
+  },
+  listJournal: () => ipcRenderer.invoke('journal:list'),
+  updateJournal: (id, patch) => ipcRenderer.invoke('journal:update', id, patch),
+  deleteJournal: (id) => ipcRenderer.invoke('journal:delete', id),
+  unwatchTrade: (symbol) => ipcRenderer.invoke('trades:unwatch', symbol),
+  tradeStatus: (symbol) => ipcRenderer.invoke('trades:status', symbol),
+  onTradeHit: (handler) => {
+    const fn = (_e: unknown, hit: Parameters<typeof handler>[0]) => handler(hit);
+    ipcRenderer.on('trade:hit', fn);
+    return () => ipcRenderer.removeListener('trade:hit', fn);
+  },
+  onAlertOpen: (handler) => {
+    const fn = (_e: unknown, symbol: string) => handler(symbol);
+    ipcRenderer.on('alert:open', fn);
+    return () => ipcRenderer.removeListener('alert:open', fn);
+  },
   onMenu: (handler) => {
     const fn = (_e: unknown, action: string) => handler(action);
     ipcRenderer.on('menu', fn);

@@ -151,3 +151,46 @@ export function mergeBars(...sources: Candle[][]): Candle[] {
   for (const src of sources) for (const c of src) m.set(c.time, c);
   return [...m.values()].sort((a, b) => a.time - b.time);
 }
+
+/** A live price update for the chart's last bar: MT4's own forming bar when the feed sends one, plus the latest bid. */
+export interface LiveTick {
+  bar?: Candle;
+  price?: number;
+  /** Broker server time of the latest tick. */
+  time?: number;
+}
+
+/**
+ * Folds a live tick into the chart's last bar. Returns the updated bar ("same"), "new" when a newer
+ * bar has started (the caller reloads the series), or undefined when nothing changed.
+ */
+export function applyLiveTick(last: Candle, tick: LiveTick, barSeconds: number): { kind: 'same'; bar: Candle } | { kind: 'new' } | undefined {
+  if (tick.bar && tick.bar.time > last.time) return { kind: 'new' };
+  if (tick.time !== undefined && tick.time >= last.time + barSeconds) return { kind: 'new' };
+  const b: Candle = { ...last };
+  if (tick.bar && tick.bar.time === last.time) {
+    b.high = Math.max(b.high, tick.bar.high);
+    b.low = Math.min(b.low, tick.bar.low);
+    b.close = tick.bar.close;
+    b.volume = Math.max(b.volume, tick.bar.volume);
+  }
+  if (tick.price !== undefined && Number.isFinite(tick.price) && tick.price > 0 && (tick.time === undefined || tick.time >= last.time)) {
+    b.close = tick.price;
+    b.high = Math.max(b.high, tick.price);
+    b.low = Math.min(b.low, tick.price);
+  }
+  if (b.close === last.close && b.high === last.high && b.low === last.low && b.volume === last.volume) return undefined;
+  return { kind: 'same', bar: b };
+}
+
+/**
+ * Frozen candles: live ticks keep arriving but the feed's newest candle is more than two bars behind
+ * them (MT4's candle data stopped refreshing while its prices did not).
+ */
+export function candlesFrozen(lastBarTime: number | undefined, tickTime: number | undefined, barSeconds: number): boolean {
+  if (!lastBarTime || tickTime === undefined || !(barSeconds > 0)) return false;
+  return tickTime - lastBarTime > 2 * barSeconds + 60;
+}
+
+/** "21:30" for a broker-clock unix time. */
+export const brokerClock = (t: number): string => new Date(t * 1000).toISOString().slice(11, 16);

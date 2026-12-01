@@ -122,10 +122,10 @@ describe('MT4 option export', () => {
   });
 });
 
-describe('bundled TrendLensFeed 1.11 option export', () => {
+describe('bundled TrendLensFeed 1.13 option export', () => {
   const src = readFileSync(resolve(__dirname, '..', 'resources', 'mt4', 'TrendLensFeed.mq4'), 'utf8');
   it('writes options.json with the fields TrendLens parses', () => {
-    expect(src).toContain('#define FEED_VERSION  "1.11"');
+    expect(src).toContain('#define FEED_VERSION  "1.13"');
     // Fast path: option prices every 0.5 s, written only when they change.
     expect(src).toMatch(/input int\s+OptionsMs\s+=\s+500;/);
     expect(src).toContain('body == g_lastOptBody');

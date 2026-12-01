@@ -6,8 +6,10 @@
 //|  * Contains NO order functions (no OrderSend / OrderModify /     |
 //|    OrderClose / OrderDelete). TrendLens's tests check this.      |
 //|  * Writes only to Terminal\Common\Files\TrendLens\ (FILE_COMMON).|
-//|  * Changes nothing in the terminal: no Market Watch edits, no    |
-//|    chart objects, no indicators.                                 |
+//|  * The only terminal change: with AutoAddAtmStrikes on, it ADDS  |
+//|    the option symbols nearest each underlying's price to Market  |
+//|    Watch (so their prices stream). It never removes symbols, and |
+//|    creates no chart objects or indicators.                       |
 //|                                                                  |
 //| OUTPUT                                                           |
 //|  candles_<SYMBOL>_<TF>.csv  closed bars (rewritten with a        |
@@ -20,7 +22,7 @@
 //|                             UnderlyingSymbols                    |
 //+------------------------------------------------------------------+
 #property copyright "TrendLens"
-#property version   "1.11"
+#property version   "1.13"
 #property strict
 
 input string Symbols      = "";                       // comma-separated; empty = this chart + Market Watch instruments
@@ -31,9 +33,12 @@ input int    HeartbeatMs  = 1000;                     // live price / forming-ba
 input bool   ExportOptions     = true;                // write option quotes to options.json
 input int    OptionsMs         = 500;                 // option quote refresh (written only when a price changed)
 input string UnderlyingSymbols = "NIFTY#,BANKNIFTY#,FINNIFTY#,SENSEX,MCRO,NIFTY,BANKNIFTY,FINNIFTY"; // spot / futures prices sent with the options
+input bool   AutoAddAtmStrikes = true;               // add the strikes nearest the price to Market Watch (never removes any)
+input int    AtmStrikesEachSide = 5;                  // strikes above and below the at-the-money strike
+input string AtmUnderlyings = "NIFTY=NIFTY#|NIFTY,BANKNIFTY=BANKNIFTY#|BANKNIFTY,FINNIFTY=FINNIFTY#|FINNIFTY,SENSEX=SENSEX|BSE_SENSEX,CRUDEOIL=MCRO|MCRUDEOIL,NATURALGAS=MNAG"; // option name = price symbol(s), first with a price wins
 
 #define OUT_DIR       "TrendLens\\"
-#define FEED_VERSION  "1.11"
+#define FEED_VERSION  "1.13"
 #define CANDLE_HEADER "bar_time,symbol,tf,open,high,low,close,tick_volume,observed_server_time,source,session"
 #define OWNER_GV      "TRENDLENS_FEED_OWNER"
 #define OWNER_TS_GV   "TRENDLENS_FEED_OWNER_TS"
@@ -50,6 +55,7 @@ uint     g_lastOptions = 0;
 uint     g_lastHeartbeat = 0;
 uint     g_lastOptWrite = 0;
 string   g_lastOptBody = "";
+uint     g_lastAtm = 0;
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -81,6 +87,9 @@ void OnTick()  { if(g_started) Poll(); }
 void OnTimer()
   {
    if(!IsWriter()) { g_started = false; return; }
+   // 1.13: an EA's copy of candle data (iTime/iClose of every symbol) is refreshed only on its own
+   // chart's ticks, so on a quiet chart (SENSEX at night) the other symbols' candles froze. Refresh it here.
+   RefreshRates();
    if(!g_started) { g_started = true; BackfillPending(); }
    else if(TimeLocal() - g_lastRetry >= 10) BackfillPending();
    Poll();
@@ -88,6 +97,12 @@ void OnTimer()
      {
       g_lastHeartbeat = GetTickCount();
       WriteHeartbeat();
+     }
+   // Every 30 s: keep the strikes around each underlying's price in Market Watch so their prices stream.
+   if(ExportOptions && AutoAddAtmStrikes && (g_lastAtm == 0 || GetTickCount() - g_lastAtm >= 30000))
+     {
+      g_lastAtm = GetTickCount();
+      AddAtmStrikes();
      }
    if(ExportOptions && GetTickCount() - g_lastOptions >= (uint)MathMax(100, OptionsMs))
      {
@@ -354,5 +369,92 @@ void WriteOptions()
    FileWriteString(h, js);
    FileClose(h);
    FileMove(tmp, FILE_COMMON, OUT_DIR + "options.json", FILE_COMMON | FILE_REWRITE);
+  }
+//+------------------------------------------------------------------+
+
+//+------------------------------------------------------------------+
+//| At-the-money strikes: for each AtmUnderlyings entry, finds the   |
+//| broker's option symbols for that name (all expiries) whose strike|
+//| is within AtmStrikesEachSide strikes of the current price, and   |
+//| adds the missing ones to Market Watch. Nothing is ever removed.  |
+//+------------------------------------------------------------------+
+double FirstPrice(string syms)
+  {
+   string alt[];
+   int n = StringSplit(syms, '|', alt);
+   for(int i = 0; i < n; i++)
+     {
+      string sym = alt[i];
+      StringTrimLeft(sym); StringTrimRight(sym);
+      double b = MarketInfo(sym, MODE_BID);
+      if(StringLen(sym) > 0 && b > 0) return b;
+     }
+   return 0;
+  }
+
+void AddAtmStrikes()
+  {
+   string maps[];
+   int nm = StringSplit(AtmUnderlyings, ',', maps);
+   if(nm <= 0 || AtmStrikesEachSide <= 0) return;
+   string names[]; double prices[];
+   ArrayResize(names, nm); ArrayResize(prices, nm);
+   for(int m = 0; m < nm; m++)
+     {
+      int eq = StringFind(maps[m], "=");
+      names[m] = eq > 0 ? StringSubstr(maps[m], 0, eq) : "";
+      StringTrimLeft(names[m]); StringTrimRight(names[m]);
+      prices[m] = eq > 0 ? FirstPrice(StringSubstr(maps[m], eq + 1)) : 0;
+     }
+   // One pass over every broker symbol: option name, strike and owner underlying.
+   int total = SymbolsTotal(false);
+   string osym[]; double ostrike[]; int oowner[];
+   int no = 0;
+   ArrayResize(osym, total); ArrayResize(ostrike, total); ArrayResize(oowner, total);
+   for(int i = 0; i < total; i++)
+     {
+      string sym = SymbolName(i, false);
+      string desc = SymbolInfoString(sym, SYMBOL_DESCRIPTION);
+      if(!IsOptionDescription(desc)) continue;
+      string w[];
+      if(StringSplit(desc, ' ', w) < 3) continue;
+      for(int m = 0; m < nm; m++)
+        {
+         if(prices[m] <= 0 || w[0] != names[m]) continue;
+         double k = StringToDouble(w[1]);
+         if(k <= 0) break;
+         osym[no] = sym; ostrike[no] = k; oowner[no] = m; no++;
+         break;
+        }
+     }
+   int added = 0;
+   for(int m = 0; m < nm; m++)
+     {
+      if(prices[m] <= 0) continue;
+      // Distinct strikes of this underlying, sorted.
+      double ks[]; int nk = 0;
+      ArrayResize(ks, no);
+      for(int j = 0; j < no; j++)
+        {
+         if(oowner[j] != m) continue;
+         bool seen = false;
+         for(int q = 0; q < nk; q++) if(ks[q] == ostrike[j]) { seen = true; break; }
+         if(!seen) ks[nk++] = ostrike[j];
+        }
+      if(nk == 0) continue;
+      ArrayResize(ks, nk);
+      ArraySort(ks);
+      int atm = 0;
+      for(int q = 1; q < nk; q++) if(MathAbs(ks[q] - prices[m]) < MathAbs(ks[atm] - prices[m])) atm = q;
+      double lo = ks[(int)MathMax(0, atm - AtmStrikesEachSide)];
+      double hi = ks[(int)MathMin(nk - 1, atm + AtmStrikesEachSide)];
+      for(int j = 0; j < no; j++)
+        {
+         if(oowner[j] != m || ostrike[j] < lo || ostrike[j] > hi) continue;
+         if(SymbolInfoInteger(osym[j], SYMBOL_SELECT) != 0) continue;
+         if(SymbolSelect(osym[j], true)) added++;
+        }
+     }
+   if(added > 0) Print("TrendLensFeed: added ", added, " at-the-money option symbols to Market Watch");
   }
 //+------------------------------------------------------------------+

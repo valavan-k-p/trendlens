@@ -73,6 +73,8 @@ export interface SeriesMeta {
   updatedAt?: number;
   /** Set when bars were resampled from a finer source timeframe. */
   sourcePeriod?: Timeframe;
+  /** MT4: live prices are arriving but the feed's candles stopped at this bar time (broker clock, unix s). */
+  frozenSince?: number;
 }
 
 export interface Series {

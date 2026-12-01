@@ -15,8 +15,14 @@ describe('bundled TrendLensFeed EA', () => {
   });
 
   it('contains no order or trading functions', () => {
-    for (const fn of ['OrderSend', 'OrderModify', 'OrderClose', 'OrderDelete', 'OrderCloseBy', 'SymbolSelect', 'ObjectCreate', 'iCustom'])
+    for (const fn of ['OrderSend', 'OrderModify', 'OrderClose', 'OrderDelete', 'OrderCloseBy', 'ObjectCreate', 'iCustom'])
       expect(code.includes(fn), fn).toBe(false);
+  });
+
+  it('only ever adds symbols to Market Watch (the at-the-money strikes), never removes them', () => {
+    const selects = code.match(/SymbolSelect\([^)]*\)/g) ?? [];
+    expect(selects).toEqual(['SymbolSelect(osym[j], true)']);
+    expect(code).toMatch(/input bool\s+AutoAddAtmStrikes = true;/);
   });
 
   it('opens files only in the terminal Common\\Files folder', () => {

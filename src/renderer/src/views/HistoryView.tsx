@@ -2,9 +2,12 @@ import { useEffect, useState } from 'react';
 import { timeframeLabel } from '@core/types';
 import type { HistoryEntry } from '../../../shared/api';
 import { ReportView } from '../components/ReportView';
+import { TradeJournal } from '../components/TradeJournal';
 import { conditionTone, reportToMarkdown, toneClass } from '../lib/report';
 
-export function HistoryView({ onOpenSymbol, notify }: { onOpenSymbol: (e: HistoryEntry) => void; notify: (msg: string, error?: boolean) => void }) {
+export function HistoryView({ onOpenSymbol, onOpenMt4, notify }: { onOpenSymbol: (e: HistoryEntry) => void; onOpenMt4: (symbol: string) => void; notify: (msg: string, error?: boolean) => void }) {
+  const [tab, setTab] = useState<'trades' | 'analyses'>(() => (localStorage.getItem('trendlens.historyTab') === 'analyses' ? 'analyses' : 'trades'));
+  useEffect(() => localStorage.setItem('trendlens.historyTab', tab), [tab]);
   const [items, setItems] = useState<HistoryEntry[]>([]);
   const [sel, setSel] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
@@ -30,9 +33,35 @@ export function HistoryView({ onOpenSymbol, notify }: { onOpenSymbol: (e: Histor
     if (p) notify(`Saved to ${p}`);
   };
 
+  const tabs = (
+    <div className="tf-group history-tabs">
+      <button className={tab === 'trades' ? 'active' : ''} onClick={() => setTab('trades')}>
+        Trades
+      </button>
+      <button className={tab === 'analyses' ? 'active' : ''} onClick={() => setTab('analyses')}>
+        Saved analyses
+      </button>
+    </div>
+  );
+
+  if (tab === 'trades')
+    return (
+      <div className="page" style={{ display: 'flex', flexDirection: 'column' }}>
+        <div className="history-head">
+          <h2>Trade history</h2>
+          {tabs}
+        </div>
+        <p className="sub">Every trade you took from the Analyzer: entry, stop-loss and target changes, SL or target hits, exit and P/L. Stored locally.</p>
+        <TradeJournal notify={notify} onOpenSymbol={onOpenMt4} />
+      </div>
+    );
+
   return (
     <div className="page" style={{ display: 'flex', flexDirection: 'column' }}>
-      <h2>Analysis history</h2>
+      <div className="history-head">
+        <h2>Analysis history</h2>
+        {tabs}
+      </div>
       <p className="sub">Saved reports, stored locally. Revisit past observations and compare them with how price developed.</p>
       {items.length === 0 ? (
         <div className="empty">

@@ -3,23 +3,29 @@ import type { AnalysisReport } from '@core/analysis/types';
 import { MIN_BARS } from '@core/analysis/engine';
 import { looksLikeBinancePair } from '@core/data';
 import { relatedContracts } from '@core/data/mt4';
+import { applyLiveTick, brokerClock, type LiveTick } from '@core/data/mt4live';
+import { breakKey, type RecentBreak } from '@core/alerts';
+import { lastExitKey, type LastExit } from '@core/ai-entries';
 import { formatPct, formatPrice } from '@core/format';
-import { TIMEFRAMES, type Quote, type Series, type SymbolInfo, type Timeframe } from '@core/types';
+import { TIMEFRAMES, timeframeSeconds, type Quote, type Series, type SymbolInfo, type Timeframe } from '@core/types';
 import type { HistoryEntry, Settings, WatchItem } from '../../shared/api';
-import { AiSignalCard } from './components/AiSignalCard';
+import { AiSignalCard, OPEN_TRADE_EVENT, optionUnderlying, tradeKey } from './components/AiSignalCard';
 import { ChartPanel } from './components/ChartPanel';
 import { HelpDialog, SettingsDialog } from './components/Dialogs';
 import { ReportView } from './components/ReportView';
 import { SymbolSearch, type SymbolSearchHandle } from './components/SymbolSearch';
 import { TickerTape } from './components/TickerTape';
 import { reportToMarkdown } from './lib/report';
+import { playAlertChime } from './lib/chime';
 import { runAnalysis } from './lib/runAnalysis';
+import { useAutoEntry } from './lib/autoEntry';
+import { EntriesView } from './views/EntriesView';
 import { HistoryView } from './views/HistoryView';
 import { MarketsView } from './views/MarketsView';
 import { OptionsView } from './views/OptionsView';
 import { UploadView } from './views/UploadView';
 
-type View = 'analyzer' | 'markets' | 'options' | 'upload' | 'history';
+type View = 'analyzer' | 'markets' | 'options' | 'upload' | 'entries' | 'history';
 const STAGES = ['Symbol', 'Timeframe', 'Context', 'Structure', 'Momentum', 'Risk view'];
 const INTRADAY: Timeframe[] = ['1m', '5m', '15m', '30m', '1h', '4h'];
 
@@ -51,6 +57,7 @@ export function App() {
   const [quotesAt, setQuotesAt] = useState(0);
   const [dialog, setDialog] = useState<'settings' | 'help' | null>(null);
   const [toast, setToast] = useState<{ msg: string; error?: boolean } | null>(null);
+  const [alertBanner, setAlertBanner] = useState<{ title: string; body: string; side: 'above' | 'below'; symbol: string; entry?: boolean } | null>(null);
   const [mt4Symbols, setMt4Symbols] = useState<SymbolInfo[]>([]);
   const [now, setNow] = useState(Date.now());
   // Chart only: hides the analysis panel so the chart uses the full width (remembered).
@@ -65,6 +72,13 @@ export function App() {
     setTimeout(() => setToast(null), 4500);
   }, []);
 
+  // Background AI scanner (Entries page): reviews the chosen instruments and notifies entries.
+  const scanNow = useAutoEntry(settings, mt4Symbols);
+  const scanRef = useRef(scanNow);
+  scanRef.current = scanNow;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
   // ---- boot
   useEffect(() => {
     void window.trendlens.getSettings().then((s) => {
@@ -72,6 +86,24 @@ export function App() {
       setSymbol(s.defaultSymbol);
       setTimeframe(s.defaultTimeframe);
     });
+    // Open trades saved by the AI card are watched for their stop-loss / target from start-up.
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k?.startsWith('trendlens.openTrade.')) continue;
+      try {
+        const t = JSON.parse(localStorage.getItem(k) ?? 'null');
+        const sym = k.slice('trendlens.openTrade.'.length);
+        if (t?.option)
+          void window.trendlens
+            .watchTrade({ symbol: sym, underlying: optionUnderlying(sym), option: t.option, entry: t.entry, stopLoss: t.stopLoss, target: t.target, since: t.since, aiNote: t.note, qty: t.qty, overnight: t.overnight })
+            .then((r) => {
+              if (r?.closed) localStorage.removeItem(k);
+            })
+            .catch(() => undefined);
+      } catch {
+        /* unreadable entry */
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -189,6 +221,54 @@ export function App() {
     return () => clearInterval(t);
   }, [settings, timeframe, symbol, loadSeries]);
 
+  // ---- live tick: between full reloads, an MT4 chart's last bar follows the heartbeat price every half second.
+  const [tick, setTick] = useState<LiveTick | null>(null);
+  const seriesRef = useRef(series);
+  seriesRef.current = series;
+  const lastTickReload = useRef(0);
+  const refreshOn = !!settings && settings.refreshSeconds > 0;
+  useEffect(() => {
+    setTick(null);
+    if (!refreshOn || symbol?.provider !== 'mt4' || view !== 'analyzer') return;
+    const sym = symbol.symbol;
+    let busy = false;
+    const t = setInterval(async () => {
+      if (busy || document.hidden) return;
+      busy = true;
+      try {
+        const tk = await window.trendlens.mt4LiveTick(sym, timeframe);
+        const s = seriesRef.current;
+        const last = s?.candles[s.candles.length - 1];
+        if (!tk || !s || !last || s.meta.symbol.toUpperCase() !== sym.toUpperCase() || s.timeframe !== timeframe) return;
+        // A new bar has started: reload so the closed bar and indicators are exact.
+        if (applyLiveTick(last, tk, timeframeSeconds(timeframe))?.kind === 'new') {
+          // Frozen MT4 candles: every tick looks like a new bar; reload only every 30 s to see if they recover.
+          if (Date.now() - lastTickReload.current > (s.meta.frozenSince ? 30_000 : 2000)) {
+            lastTickReload.current = Date.now();
+            void loadSeries(true);
+          }
+          return;
+        }
+        setTick((prev) =>
+          prev && prev.price === tk.price && prev.time === tk.time && prev.bar?.time === tk.bar?.time && prev.bar?.close === tk.bar?.close && prev.bar?.high === tk.bar?.high && prev.bar?.low === tk.bar?.low && prev.bar?.volume === tk.bar?.volume
+            ? prev
+            : tk,
+        );
+      } catch {
+        /* feed busy: the next tick or the full reload catches up */
+      } finally {
+        busy = false;
+      }
+    }, 500);
+    return () => clearInterval(t);
+  }, [refreshOn, symbol, timeframe, view, loadSeries]);
+  const liveBar = useMemo(() => {
+    const last = series?.candles[series.candles.length - 1];
+    if (!series || !last || !tick || series.meta.provider !== 'mt4') return null;
+    const r = applyLiveTick(last, tick, timeframeSeconds(series.timeframe));
+    return r?.kind === 'same' ? r.bar : null;
+  }, [series, tick]);
+
   const allWatch = useMemo<WatchItem[]>(() => {
     if (!settings) return [];
     const m = new Map<string, WatchItem>();
@@ -296,13 +376,79 @@ export function App() {
   };
   useEffect(() => window.trendlens.onMenu((a) => handlers.current[a]?.()), []);
 
+  // Breakout alert fired (the Windows notification is shown by the main process): chime + banner.
+  useEffect(
+    () =>
+      window.trendlens.onAlert((hit) => {
+        playAlertChime(hit.side);
+        setAlertBanner({ title: hit.title, body: hit.body, side: hit.side, symbol: hit.alert.symbol });
+        // The next AI review on this symbol is told about the break (see AiSignalCard).
+        const b: RecentBreak = { side: hit.side, level: hit.level, price: hit.price, at: Date.now(), source: hit.alert.source };
+        localStorage.setItem(breakKey(hit.alert.symbol), JSON.stringify(b));
+        // Auto AI entries: review that instrument at once, so the entry (or why not) comes without a click.
+        const ae = settingsRef.current?.autoEntry;
+        if (ae?.enabled && ae.symbols.some((s) => s.toUpperCase() === hit.alert.symbol.toUpperCase())) void scanRef.current(hit.alert.symbol, false, 'breakout');
+      }),
+    [],
+  );
+  // Open trade hit its stop-loss or target (notification shown by the main process): chime + banner.
+  useEffect(
+    () =>
+      window.trendlens.onTradeHit((h) => {
+        const side = h.status.hit === 'target' ? 'above' : 'below';
+        if (!h.silent) {
+          playAlertChime(side);
+          setAlertBanner({ title: h.title, body: h.body, side, symbol: h.symbol });
+        }
+        if (!h.closed) return;
+        // The stop-loss / target closed the trade: forget it, and look for a new entry on that instrument.
+        let t: { option?: string; entry?: string } | null = null;
+        try {
+          t = JSON.parse(localStorage.getItem(tradeKey(h.symbol)) ?? 'null');
+        } catch {
+          /* unreadable */
+        }
+        localStorage.removeItem(tradeKey(h.symbol));
+        window.dispatchEvent(new Event(OPEN_TRADE_EVENT));
+        if (t?.option && h.status.hit) {
+          const x: LastExit = { option: t.option, entry: t.entry ?? '', exit: h.exitPrice, kind: h.status.hit, at: Date.now() };
+          localStorage.setItem(lastExitKey(h.symbol), JSON.stringify(x));
+        }
+        if (settingsRef.current?.hasApiKey) void scanRef.current(h.symbol, false, 'closed');
+      }),
+    [],
+  );
+  // New AI entry from the scanner (the Windows notification is shown by the main process): chime + banner.
+  useEffect(
+    () =>
+      window.trendlens.onEntry((x) => {
+        const side = x.entry.action === 'BUY_CE' ? 'above' : 'below';
+        playAlertChime(side);
+        setAlertBanner({ title: x.title, body: x.body, side, symbol: x.entry.symbol, entry: true });
+      }),
+    [],
+  );
+  useEffect(() => window.trendlens.onEntryOpen(() => setView('entries')), []);
+  // Clicking the notification opens that instrument's chart.
+  const mt4SymbolsRef = useRef(mt4Symbols);
+  mt4SymbolsRef.current = mt4Symbols;
+  useEffect(
+    () =>
+      window.trendlens.onAlertOpen((sym) => {
+        setView('analyzer');
+        const info = mt4SymbolsRef.current.find((x) => x.symbol.toUpperCase() === sym.toUpperCase());
+        if (info) setSymbol(info);
+      }),
+    [],
+  );
+
   if (!settings) return <div className="empty">Starting TrendLens…</div>;
 
-  const last = series?.candles[series.candles.length - 1];
+  const last = liveBar ?? series?.candles[series.candles.length - 1];
   const prev = series?.candles[series.candles.length - 2];
   const chg = last && prev ? ((last.close - prev.close) / prev.close) * 100 : undefined;
   const dayQuote = symbol ? quotes.get(symbol.symbol.toUpperCase()) : undefined;
-  // MT4 charts refresh every few seconds, faster than quotes, so their last bar is the freshest price.
+  // MT4 charts follow the live tick, faster than quotes, so their last bar is the freshest price.
   const headPrice = symbol?.provider === 'mt4' && last ? last.close : (dayQuote?.price ?? last?.close);
   const headPct =
     dayQuote && Number.isFinite(dayQuote.previousClose) && dayQuote.previousClose !== 0 && headPrice !== undefined
@@ -325,6 +471,7 @@ export function App() {
               ['markets', 'Markets'],
               ['options', 'Option Chain'],
               ['upload', 'AI Assistant'],
+              ['entries', 'Entries'],
               ['history', 'History'],
             ] as [View, string][]
           ).map(([id, label]) => (
@@ -355,7 +502,7 @@ export function App() {
       <main className="main">
         {view === 'analyzer' && (
           <div className={`analyzer${chartOnly ? ' chart-only' : ''}`}>
-            <section className="chart-col">
+            <section className={`chart-col${series?.meta.frozenSince ? ' has-warn' : ''}`}>
               <div className="workflow">
                 <span className="step">
                   <span className="step-num">01</span>
@@ -446,7 +593,12 @@ export function App() {
                   <option value="none">None</option>
                 </select>
               </div>
-              <ChartPanel series={series} report={report} indicators={ind} lowerPane={settings.lowerPane} theme={settings.theme} loading={loading} error={error} captureRef={captureRef} />
+              {series?.meta.frozenSince && (
+                <div className="frozen-warn" role="alert">
+                  <b>MT4's {series.meta.symbol} candles stopped at {brokerClock(series.meta.frozenSince)} (broker time)</b>, though its prices are still live, so this chart is out of date. Update the MT4 feed: Settings → Install MT4 live feed, then in MT4 drag TrendLensFeed onto any chart again (or restart MT4).
+                </div>
+              )}
+              <ChartPanel series={series} liveBar={liveBar} report={report} indicators={ind} lowerPane={settings.lowerPane} theme={settings.theme} loading={loading} error={error} captureRef={captureRef} />
             </section>
 
             <aside className="side-col" hidden={chartOnly}>
@@ -476,7 +628,7 @@ export function App() {
                     </button>
                   </div>
                   <div style={{ padding: '10px 14px 0' }}>
-                    <AiSignalCard report={report} candles={series?.candles ?? []} settings={settings} capture={captureRef} onOpenSettings={() => setDialog('settings')} />
+                    <AiSignalCard report={report} candles={series?.candles ?? []} brokerTime={series?.meta.provider === 'mt4'} name={series?.meta.name} frozenSince={series?.meta.frozenSince} settings={settings} capture={captureRef} onOpenSettings={() => setDialog('settings')} />
                   </div>
                   <ReportView report={report} />
                 </>
@@ -512,9 +664,30 @@ export function App() {
           <OptionsView settings={settings} active={view === 'options'} notify={notify} onOpenSettings={() => setDialog('settings')} />
         </div>
         {view === 'upload' && <UploadView hasApiKey={settings.hasApiKey} currentReport={report} onOpenSettings={() => setDialog('settings')} notify={notify} />}
+        {view === 'entries' && (
+          <EntriesView
+            settings={settings}
+            onSettings={setSettings}
+            mt4Symbols={mt4Symbols}
+            scanNow={scanNow}
+            notify={notify}
+            onOpenSymbol={(sym) => {
+              const info = mt4Symbols.find((x) => x.symbol.toUpperCase() === sym.toUpperCase());
+              if (!info) return notify(`${sym} is not in MT4 right now.`, true);
+              setView('analyzer');
+              setSymbol(info);
+            }}
+          />
+        )}
         {view === 'history' && (
           <HistoryView
             notify={notify}
+            onOpenMt4={(sym) => {
+              const info = mt4Symbols.find((x) => x.symbol.toUpperCase() === sym.toUpperCase());
+              if (!info) return notify(`${sym} is not in MT4 right now.`, true);
+              setView('analyzer');
+              setSymbol(info);
+            }}
             onOpenSymbol={(e: HistoryEntry) => {
               const sym = e.report.symbol;
               if (e.provider === 'csv') return notify('CSV imports cannot be reopened automatically — import the file again.', true);
@@ -556,6 +729,39 @@ export function App() {
       {dialog === 'settings' && <SettingsDialog key={`${settings.aiProvider}:${settings.savedKeys.join()}:${(settings.aiFallback ?? []).join()}`} settings={settings} onClose={() => setDialog(null)} onSaved={setSettings} />}
       {dialog === 'help' && <HelpDialog onClose={() => setDialog(null)} />}
       {toast && <div className={`toast ${toast.error ? 'error' : ''}`}>{toast.msg}</div>}
+      {alertBanner && (
+        <div className={`alert-banner ${alertBanner.side === 'above' ? 'up' : 'down'}`} role="alert">
+          <div className="alert-banner-title">🔔 {alertBanner.title}</div>
+          <div className="alert-banner-body">{alertBanner.body}</div>
+          <div className="alert-banner-actions">
+            {alertBanner.entry && (
+              <button
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setView('entries');
+                  setAlertBanner(null);
+                }}
+              >
+                View entry
+              </button>
+            )}
+            <button
+              className="btn btn-primary btn-sm"
+              onClick={() => {
+                const info = mt4Symbols.find((x) => x.symbol.toUpperCase() === alertBanner.symbol.toUpperCase());
+                setView('analyzer');
+                if (info) setSymbol(info);
+                setAlertBanner(null);
+              }}
+            >
+              Open chart
+            </button>
+            <button className="btn btn-sm" onClick={() => setAlertBanner(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

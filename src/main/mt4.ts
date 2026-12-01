@@ -22,7 +22,7 @@ import {
   type Mt4FileInfo,
   type Mt4Symbol,
 } from '@core/data/mt4';
-import { mergeBars } from '@core/data/mt4live';
+import { candlesFrozen, mergeBars, type LiveTick } from '@core/data/mt4live';
 import { resample } from '@core/data/resample';
 import type { Candle, Quote, Series, SymbolInfo, Timeframe } from '@core/types';
 import { timeframeLabel } from '@core/types';
@@ -290,7 +290,7 @@ function readHst(info: Mt4FileInfo): { candles: Candle[]; mtimeMs: number } {
 }
 
 /** .hst history + exporter closed bars + live forming bar for one MT4 period. */
-function barsForPeriod(s: Mt4Symbol, period: number): { candles: Candle[]; updatedMs: number; live: boolean } {
+function barsForPeriod(s: Mt4Symbol, period: number): { candles: Candle[]; updatedMs: number; live: boolean; feedTime: number } {
   const hstInfo = files.find((f) => f.server === s.server && f.symbol === s.symbol && f.period === period);
   const hst = hstInfo ? readHst(hstInfo) : undefined;
   const closed = live.closedBars(s.symbol, period);
@@ -301,8 +301,13 @@ function barsForPeriod(s: Mt4Symbol, period: number): { candles: Candle[]; updat
     candles: mergeBars(hst?.candles ?? [], closed?.bars ?? [], formList),
     updatedMs: Math.max(hst?.mtimeMs ?? 0, closed?.mtimeMs ?? 0, formList.length ? Date.now() : 0),
     live: formList.length > 0,
+    // Newest candle the feed itself has (closed bars or MT4's own forming bar), for frozen-candle checks.
+    feedTime: Math.max(lastClosed, live.exactFormingBar(s.symbol, period)?.time ?? 0),
   };
 }
+
+/** MT4 period (minutes) in seconds. */
+const MT4_PERIODS_SECONDS = (period: number) => period * 60;
 
 export function getSeries(symbol: string, tf: Timeframe): Series {
   refreshCatalog();
@@ -324,6 +329,10 @@ export function getSeries(symbol: string, tf: Timeframe): Series {
   if (!best) throw new Error(`MT4's history for ${symbol} is empty. Open its chart in MetaTrader 4 first.`);
   // Deeper history built from finer bars, on the broker's grid, with MT4's exact bars laid on top.
   const candles = best.period !== want && exact?.candles.length ? mergeBars(best.candles, exact.candles) : best.candles;
+  // Prices live but MT4's candles stuck (e.g. TrendLensFeed before 1.13 on a chart that stopped ticking).
+  const q = live.liveQuote(s.symbol);
+  const feedTime = exact?.feedTime ?? best.feedTime;
+  const frozenSince = candlesFrozen(feedTime, q?.time, MT4_PERIODS_SECONDS(want ?? best.period)) ? feedTime : undefined;
   return {
     timeframe: tf,
     candles,
@@ -337,8 +346,23 @@ export function getSeries(symbol: string, tf: Timeframe): Series {
       volumeAvailable: best.candles.slice(-50).some((c) => c.volume > 0),
       updatedAt: best.updatedMs,
       sourcePeriod: best.period !== want ? MT4_PERIODS[best.period] : undefined,
+      frozenSince,
     },
   };
+}
+
+/**
+ * The live price for the chart's last bar, read straight from the heartbeat (no history files), so
+ * the chart can follow every tick between full reloads. Weekly and monthly bars use the full reload.
+ */
+export function liveTick(symbol: string, tf: Timeframe): LiveTick | null {
+  const want = TF_TO_MT4[tf];
+  if (!want || want > 1440) return null;
+  live.pollNow();
+  const q = live.liveQuote(symbol);
+  const bar = live.exactFormingBar(symbol, want);
+  if (!q && !bar) return null;
+  return { bar, price: q?.price, time: q?.time };
 }
 
 /** Last price (live heartbeat when available) and change versus the previous session close. */

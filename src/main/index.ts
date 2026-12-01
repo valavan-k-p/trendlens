@@ -5,12 +5,17 @@ import type { AiProviderId } from '@core/ai/providers';
 import { parseCsv } from '@core/data/csv';
 import { parseOptionChainCsv } from '@core/options/providers/csv';
 import type { OptionExchange } from '@core/options/types';
+import type { Timeframe } from '@core/types';
 import * as market from './market';
 import * as store from './store';
 import { reviewChart, testAi } from './ai';
 import { aiChat, aiSignal } from './ai-trading';
 import { usageSummary } from './ai-usage';
 import * as mt4 from './mt4';
+import * as alerts from './alerts';
+import * as journal from './journal';
+import * as entries from './entries';
+import * as autoTrigger from './auto-trigger';
 import { installFeed } from './mt4install';
 import * as options from './options/service';
 import type { OptionCredentials, OptionDataProvider, Settings, WatchItem } from '../shared/api';
@@ -150,6 +155,20 @@ function registerIpc(): void {
     if (mt4.feedTargets().includes(dataDir)) return shell.openPath(join(dataDir, 'MQL4', 'Experts'));
   });
   ipcMain.handle('mt4:instruments', () => mt4.instruments());
+  ipcMain.handle('alerts:list', () => alerts.list());
+  ipcMain.handle('alerts:set', (_e, a) => alerts.set(a));
+  ipcMain.handle('entries:list', () => entries.list());
+  ipcMain.handle('entries:add', (_e, x) => entries.add(x, () => win));
+  ipcMain.handle('entries:status', (_e, id: string, status) => entries.setStatus(String(id), status));
+  ipcMain.handle('entries:delete', (_e, id: string) => entries.remove(String(id)));
+  ipcMain.handle('journal:list', () => journal.list());
+  ipcMain.handle('journal:update', (_e, id: string, patch) => journal.update(String(id), patch ?? {}));
+  ipcMain.handle('journal:delete', (_e, id: string) => journal.remove(String(id)));
+  ipcMain.handle('trades:watch', (_e, t) => alerts.watchTrade(t));
+  ipcMain.handle('trades:unwatch', (_e, symbol: string) => alerts.unwatchTrade(String(symbol)));
+  ipcMain.handle('trades:status', (_e, symbol: string) => alerts.tradeStatusFor(String(symbol)));
+  ipcMain.handle('alerts:cancel', (_e, idOrSymbol: string) => alerts.cancel(String(idOrSymbol)));
+  ipcMain.handle('mt4:liveTick', (_e, symbol: string, tf: Timeframe) => mt4.liveTick(symbol, tf));
   ipcMain.handle('mt4:pickFolder', async () => {
     const r = await dialog.showOpenDialog(win!, {
       title: 'Choose the MetaTrader 4 data folder (the one that contains "history")',
@@ -213,6 +232,7 @@ function registerIpc(): void {
 }
 
 app.whenReady().then(() => {
+  store.logKeyCheck();
   app.setAppUserModelId('local.trendlens.app');
   mt4.setMt4Folder(store.getSettings().mt4Folder);
   registerIpc();
@@ -220,6 +240,9 @@ app.whenReady().then(() => {
   createWindow();
   // Push "new MT4 option prices" to the page the moment the EA writes them.
   options.watchMt4Options(() => win?.webContents.send('options:mt4Changed'));
+  // Breakout alerts keep watching the live MT4 price while the window is minimised.
+  alerts.start(() => win);
+  autoTrigger.start(() => win);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

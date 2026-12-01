@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { analyze } from '@core/analysis/engine';
-import { NEWS_SYSTEM, SIGNAL_SYSTEM, parseSignal, signalContext, trimHistory, type ChatTurn } from '@core/ai/trading';
+import { NEWS_SYSTEM, SIGNAL_SYSTEM, parseSignal, signalContext, strikeCoverage, trimHistory, type ChatTurn } from '@core/ai/trading';
 import { geminiBody, geminiUrl, parseGemini, withoutOptional } from '@core/ai/gemini';
 import { fromCloses, series, zigzag } from './fixtures';
 
@@ -36,7 +36,7 @@ describe('AI trade signal prompt', () => {
   });
 
   it('says when no option prices are available', () => {
-    expect(signalContext({ report, candles })).toContain('Options: no live option prices; give spot levels');
+    expect(signalContext({ report, candles })).toContain('Options: no live option prices, so no premium entry is possible');
   });
 
   it('reads the strict JSON reply, also inside code fences or with long field names', () => {
@@ -72,7 +72,8 @@ describe('AI trade signal prompt', () => {
     expect(kept.length).toBeLessThanOrEqual(6);
     expect(kept.slice(0, -1).every((t) => !t.imageBase64)).toBe(true);
     expect(kept.at(-1)!.imageBase64).toBe('AAA');
-    expect(NEWS_SYSTEM).toMatch(/credible/);
+    expect(NEWS_SYSTEM).toMatch(/exact question/);
+    expect(NEWS_SYSTEM).toMatch(/CHART/);
   });
 });
 
@@ -206,5 +207,48 @@ describe('market session for signals', () => {
     expect(isSearchUnavailable(429, 'Quota exceeded for google_search')).toBe(true);
     expect(isSearchUnavailable(400, 'Invalid value at thinking_level')).toBe(false);
     expect(withoutSearch({ contents: [], tools: [{ google_search: {} }] })).toEqual({ contents: [] });
+  });
+});
+
+import { dayLine as dayOf } from '@core/ai/trading';
+
+describe('chat chart context', () => {
+  it('summarises today against the previous close', () => {
+    const bar = (o: number, h: number, l: number, c: number) => ({ time: 0, open: o, high: h, low: l, close: c, volume: 0 });
+    expect(dayOf([bar(330, 336, 329, 334.9), bar(334, 335, 324.5, 326.8)])).toBe('Day: open 334.00 high 335.00 low 324.50 last 326.80 · prev close 334.90 (-2.42%)');
+    expect(dayOf([bar(1, 1, 1, 1)])).toBe('');
+  });
+});
+
+import { dailyFromIntraday as daysOf } from '@core/ai/trading';
+
+describe('live daily range', () => {
+  it('groups intraday bars by their own calendar day', () => {
+    const b = (time: number, o: number, h: number, l: number, c: number) => ({ time, open: o, high: h, low: l, close: c, volume: 1 });
+    const d = 86400;
+    expect(daysOf([b(d + 100, 10, 12, 9, 11), b(d + 900, 11, 13, 10, 12), b(2 * d + 60, 12, 12.5, 8, 9)])).toEqual([
+      { time: d, open: 10, high: 13, low: 9, close: 12, volume: 2 },
+      { time: 2 * d, open: 12, high: 12.5, low: 8, close: 9, volume: 1 },
+    ]);
+  });
+});
+
+describe('option entry only', () => {
+  it('asks for premiums, never spot levels', () => {
+    expect(SIGNAL_SYSTEM).toContain('never spot levels');
+    expect(SIGNAL_SYSTEM).not.toContain('else underlying levels');
+  });
+
+  it('spots missing ATM strikes (the SENSEX 84626 case with Market Watch 83100-84000)', () => {
+    const strikes = [83100, 83200, 83300, 83400, 83500, 83600, 83700, 83800, 83900, 84000];
+    expect(strikeCoverage(strikes, 84626.2)).toEqual({ nearest: 84000, step: 100, atm: 84600, missing: [84400, 84500, 84600, 84700, 84800] });
+    expect(strikeCoverage(strikes, 83655)).toEqual({ nearest: 83700, step: 100 });
+    expect(strikeCoverage([], 100)).toBeUndefined();
+  });
+
+  it('tells the AI to use only priced strikes when ATM is missing', () => {
+    const ctx = signalContext({ report, candles, options: { underlying: 'SENSEX', expiry: '2026-12-03', daysToExpiry: 2, rows: [{ strike: 84000, ce: { ltp: 700 }, pe: { ltp: 40 } }], source: 'MT4', missingNearSpot: 'no prices for strikes near spot 84626 (ATM 84600); priced only 83100-84000' } });
+    expect(ctx).toContain('Options note: no prices for strikes near spot 84626');
+    expect(ctx).toContain('use only the priced strikes above, else NO_TRADE');
   });
 });

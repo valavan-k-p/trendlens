@@ -3,6 +3,8 @@ import { app, safeStorage } from 'electron';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { AI_PROVIDER_IDS, type AiProviderId } from '@core/ai/providers';
+import { DEFAULT_AUTO_ENTRY } from '@core/ai-entries';
+import { DEFAULT_SIZING } from '@core/entry-size';
 import type { HistoryEntry, OptionDataProvider, Settings } from '../shared/api';
 
 const dir = () => app.getPath('userData');
@@ -78,6 +80,8 @@ export const DEFAULT_SETTINGS: Omit<Settings, 'hasApiKey' | 'savedKeys' | 'optio
   optionRiskFreeRate: 6.5,
   optionDividendYield: 0,
   optionSnapshotSeconds: 60,
+  entrySizing: DEFAULT_SIZING,
+  autoEntry: DEFAULT_AUTO_ENTRY,
 };
 
 interface StoredSettings extends Partial<Omit<Settings, 'hasApiKey' | 'savedKeys' | 'optionKeys'>> {
@@ -102,23 +106,47 @@ const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(
  */
 function readSettingsFile(): StoredSettings {
   const p = file('settings.json');
+  let lastError = '';
   for (let i = 0; i < 6; i++) {
     try {
-      if (!existsSync(p)) return lastGood ? structuredClone(lastGood) : {}; // first run
       const v = JSON.parse(readFileSync(p, 'utf8')) as unknown;
       if (v && typeof v === 'object' && !Array.isArray(v)) {
+        if (!lastGood || i > 0) settingsLog(`read ok${i ? ` after ${i} retries (${lastError})` : ''}: ${Object.keys((v as StoredSettings).encryptedApiKeys ?? {}).length} AI keys · ${p}`);
         lastGood = v as StoredSettings;
         return structuredClone(lastGood);
       }
-      break; // valid JSON but not settings: treat as damaged
-    } catch {
-      pause(50);
+      lastError = 'not a settings object';
+      break;
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        settingsLog(`no settings file yet (first run) · ${p}`);
+        return lastGood ? structuredClone(lastGood) : {};
+      }
+      lastError = code ?? (e as Error).message;
+      pause(i < 2 ? 50 : 250);
     }
   }
+  settingsLog(`read FAILED (${lastError}) · ${p}${lastGood ? ' · using the last good copy' : ''}`);
   if (lastGood) return structuredClone(lastGood);
   const bak = readJson<StoredSettings | null>('settings.bak.json', null);
-  if (bak && typeof bak === 'object' && !Array.isArray(bak)) return bak;
-  throw new Error(`TrendLens could not read its settings file (${p}). Nothing was saved, so your API keys are untouched. Close and reopen TrendLens.`);
+  if (bak && typeof bak === 'object' && !Array.isArray(bak)) {
+    settingsLog('using settings.bak.json');
+    return bak;
+  }
+  throw new Error(`TrendLens could not read its settings file (${lastError}). Nothing was saved, so your API keys are untouched. Close and reopen TrendLens.`);
+}
+
+/** A short diagnostic log (settings.log in the app-data folder, last 200 lines). Never contains keys. */
+function settingsLog(line: string): void {
+  try {
+    const f = file('settings.log');
+    const old = existsSync(f) ? readFileSync(f, 'utf8').split('\n').filter(Boolean).slice(-199) : [];
+    mkdirSync(dir(), { recursive: true });
+    writeFileSync(f, [...old, `${new Date().toISOString()} pid ${process.pid} ${line}`].join('\n') + '\n', 'utf8');
+  } catch {
+    /* logging must never break settings */
+  }
 }
 
 /** Writes settings.json and a copy in settings.bak.json. */
@@ -146,7 +174,8 @@ export function getSettings(): Settings {
   let stored: StoredSettings;
   try {
     stored = readStored();
-  } catch {
+  } catch (e) {
+    settingsLog(`showing defaults: ${(e as Error).message}`);
     stored = {}; // shows defaults; saving stays blocked until the file can be read
   }
   const { encryptedApiKeys = {}, encryptedSecrets = {}, ...rest } = stored;
@@ -155,6 +184,8 @@ export function getSettings(): Settings {
     ...rest,
     indicators: { ...DEFAULT_SETTINGS.indicators, ...(rest.indicators ?? {}) },
     aiModels: { ...(rest.aiModels ?? {}) },
+    entrySizing: { ...DEFAULT_SETTINGS.entrySizing, ...(rest.entrySizing ?? {}) },
+    autoEntry: { ...DEFAULT_SETTINGS.autoEntry, ...(rest.autoEntry ?? {}) },
   };
   if (!AI_PROVIDER_IDS.includes(s.aiProvider)) s.aiProvider = 'anthropic';
   const savedKeys = AI_PROVIDER_IDS.filter((p) => !!encryptedApiKeys[p]);
@@ -237,4 +268,23 @@ export function deleteHistory(id: string): HistoryEntry[] {
   const list = listHistory().filter((e) => e.id !== id);
   writeJson('history.json', list);
   return list;
+}
+
+/** Logs how many saved keys this Windows account can decrypt (counts only, never the keys). */
+export function logKeyCheck(): void {
+  try {
+    const stored = readStored();
+    const names = [...Object.keys(stored.encryptedApiKeys ?? {}), ...Object.keys(stored.encryptedSecrets ?? {})];
+    let ok = 0;
+    for (const enc of [...Object.values(stored.encryptedApiKeys ?? {}), ...Object.values(stored.encryptedSecrets ?? {})]) {
+      try {
+        if (enc && safeStorage.decryptString(Buffer.from(enc, 'base64'))) ok++;
+      } catch {
+        /* counted as failed */
+      }
+    }
+    settingsLog(`saved keys: ${names.length}, decrypt OK: ${ok}${names.length && ok < names.length ? ' (re-enter the keys that fail in Settings)' : ''}`);
+  } catch (e) {
+    settingsLog(`key check skipped: ${(e as Error).message}`);
+  }
 }

@@ -225,7 +225,7 @@ function maybeSave(c: OptionChain): boolean {
 
 const MT4_OPTIONS_FILE = () => join(app.getPath('appData'), 'MetaQuotes', 'Terminal', 'Common', 'Files', 'TrendLens', 'options.json');
 const MT4_SETUP =
-  'In TrendLens: Settings → Install MT4 live feed. In MT4: remove TrendLensFeed from its chart and drag it on again (or restart MT4) so version 1.10 runs, and keep the option symbols in Market Watch.';
+  'In TrendLens: Settings → Install MT4 live feed. In MT4: remove TrendLensFeed from its chart and drag it on again (or restart MT4) so version 1.13 runs. It adds the strikes near the price to Market Watch by itself.';
 
 /** The public exchange contract list (Upstox instrument master, no key needed): expiries, monthly flags, lot sizes. */
 async function publicContracts(exchange: OptionExchange): Promise<OptionUnderlying[]> {

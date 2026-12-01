@@ -19,11 +19,13 @@ import {
 import * as ind from '@core/indicators';
 import type { AnalysisReport } from '@core/analysis/types';
 import { formatPrice, formatVolume, priceDecimals } from '@core/format';
-import type { Series } from '@core/types';
+import type { Candle, Series } from '@core/types';
 import type { Settings } from '../../../shared/api';
 
 interface Props {
   series: Series | null;
+  /** The series' last bar updated from the live MT4 tick; drawn without redrawing the whole chart. */
+  liveBar?: Candle | null;
   report: AnalysisReport | null;
   indicators: Settings['indicators'];
   lowerPane: Settings['lowerPane'];
@@ -59,7 +61,7 @@ function palette(theme: Settings['theme']) {
   };
 }
 
-export function ChartPanel({ series, report, indicators, lowerPane, theme, loading, error, captureRef }: Props) {
+export function ChartPanel({ series, liveBar, report, indicators, lowerPane, theme, loading, error, captureRef }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRefs = useRef<ISeriesApi<never>[]>([]);
@@ -67,6 +69,12 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
   const keyRef = useRef<string>('');
   const lowerRef = useRef<Settings['lowerPane']>(lowerPane);
   const [legend, setLegend] = useState<Legend | null>(null);
+  const candlesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  /** The last bar as drawn, for live updates: its time, the time shift, previous close and colours. */
+  const drawnRef = useRef<{ time: number; shift: number; prevClose: number; bull: string; bear: string } | null>(null);
+  const defRef = useRef<Legend | null>(null);
+  const hoverRef = useRef(false);
 
   // Create the chart once.
   useEffect(() => {
@@ -111,6 +119,9 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
     markersRef.current = null;
     for (const s of seriesRefs.current) chart.removeSeries(s);
     seriesRefs.current = [];
+    candlesRef.current = null;
+    volRef.current = null;
+    drawnRef.current = null;
     // Remove empty extra panes left from a previous lower-pane choice.
     while (chart.panes().length > 1) chart.removePane(chart.panes().length - 1);
     if (!series || !series.candles.length) {
@@ -143,11 +154,13 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
       }),
     );
     candles.setData(c.map((x) => ({ time: t(x.time), open: x.open, high: x.high, low: x.low, close: x.close })));
+    candlesRef.current = candles;
 
     if (indicators.volume && series.meta.volumeAvailable) {
       const vol = track(chart.addSeries(HistogramSeries, { priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false }));
       vol.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
       vol.setData(c.map((x) => ({ time: t(x.time), value: x.volume, color: x.close >= x.open ? `${p.bull}55` : `${p.bear}55` })));
+      volRef.current = vol;
     }
 
     const close = ind.closes(c);
@@ -259,11 +272,16 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
     const lastBar = c[c.length - 1];
     const prevBar = c[c.length - 2] ?? lastBar;
     const def: Legend = { o: lastBar.open, h: lastBar.high, l: lastBar.low, c: lastBar.close, v: lastBar.volume, chg: ((lastBar.close - prevBar.close) / prevBar.close) * 100 };
+    defRef.current = def;
+    drawnRef.current = { time: lastBar.time, shift, prevClose: prevBar.close, bull: p.bull, bear: p.bear };
+    hoverRef.current = false;
     setLegend(def);
     const byTime = new Map(c.map((x, i) => [x.time + shift, i]));
     const onMove = (param: { time?: Time }) => {
       const i = param.time !== undefined ? byTime.get(param.time as number) : undefined;
-      if (i === undefined) return setLegend(def);
+      // The last bar's legend follows the live tick.
+      hoverRef.current = i !== undefined && i !== c.length - 1;
+      if (i === undefined || i === c.length - 1) return setLegend(defRef.current);
       const x = c[i];
       const prev = c[i - 1] ?? x;
       setLegend({ o: x.open, h: x.high, l: x.low, c: x.close, v: x.volume, chg: ((x.close - prev.close) / prev.close) * 100 });
@@ -271,6 +289,19 @@ export function ChartPanel({ series, report, indicators, lowerPane, theme, loadi
     chart.subscribeCrosshairMove(onMove);
     return () => chart.unsubscribeCrosshairMove(onMove);
   }, [series, report, indicators, lowerPane, theme]);
+
+  // Live tick: move only the last candle (and its volume bar). Also runs after each full redraw.
+  useEffect(() => {
+    const d = drawnRef.current;
+    const cs = candlesRef.current;
+    if (!liveBar || !d || !cs || liveBar.time !== d.time) return;
+    const time = (liveBar.time + d.shift) as UTCTimestamp;
+    cs.update({ time, open: liveBar.open, high: liveBar.high, low: liveBar.low, close: liveBar.close });
+    volRef.current?.update({ time, value: liveBar.volume, color: liveBar.close >= liveBar.open ? `${d.bull}55` : `${d.bear}55` });
+    const def: Legend = { o: liveBar.open, h: liveBar.high, l: liveBar.low, c: liveBar.close, v: liveBar.volume, chg: ((liveBar.close - d.prevClose) / d.prevClose) * 100 };
+    defRef.current = def;
+    if (!hoverRef.current) setLegend(def);
+  }, [liveBar, series, report, indicators, lowerPane, theme]);
 
   return (
     <div className="chart-wrap">

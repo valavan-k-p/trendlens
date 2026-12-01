@@ -129,8 +129,10 @@ const heartbeats = new Map<string, Heartbeat>(); // per feed folder
 const minutes = new Map<string, Candle[]>();
 const MAX_MINUTES = 1600;
 let timer: NodeJS.Timeout | undefined;
+let lastPollMs = 0;
 
 function pollHeartbeats(): void {
+  lastPollMs = Date.now();
   for (const dir of feedDirs()) {
     try {
       const hb = parseHeartbeat(readFileSync(join(dir, 'heartbeat.json'), 'latin1'));
@@ -151,6 +153,11 @@ function pollHeartbeats(): void {
       /* EA mid-write or not running */
     }
   }
+}
+
+/** Re-reads the heartbeats now unless that happened in the last 200 ms (used by the chart's live tick). */
+export function pollNow(): void {
+  if (Date.now() - lastPollMs >= 200) pollHeartbeats();
 }
 
 export function startPolling(): void {
@@ -185,6 +192,15 @@ export function formingBar(symbol: string, period: number, lastClosedTime: numbe
     if (exact && (lastClosedTime === undefined || exact.time > lastClosedTime)) return exact;
   }
   return formingFromMinutes(minutes.get(symbol.toUpperCase()) ?? [], period, lastClosedTime);
+}
+
+/** MT4's own forming bar for a symbol/period from TrendLensFeed, without building one from minute samples. */
+export function exactFormingBar(symbol: string, period: number): Candle | undefined {
+  for (const hb of liveHeartbeats()) {
+    const bar = hb.quotes.find((q) => q.symbol.toUpperCase() === symbol.toUpperCase())?.bars?.[period];
+    if (bar) return bar;
+  }
+  return undefined;
 }
 
 export function liveQuote(symbol: string): { price: number; time: number } | undefined {

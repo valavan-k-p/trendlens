@@ -43,6 +43,12 @@ export async function newsFor(o: { symbol?: string; question?: string; max?: num
     )
   ).flat();
   // Google News results already match the search query, so they get a bonus over unmatched feed items.
-  const chosen = rankHeadlines(all, keywords, Date.now() / 1000, o.max ?? 18, 36, (h) => (h.feed === 'Google News' ? 1.5 : 0));
+  const now = Date.now() / 1000;
+  const boost = (h: Headline) => (h.feed === 'Google News' ? 1.5 : 0);
+  const max = o.max ?? 18;
+  // Last 24 h first, widened to 48 h only when that leaves too little; the most relevant are kept, then sent newest first.
+  let chosen = rankHeadlines(all, keywords, now, max, 24, boost);
+  if (chosen.length < Math.min(4, max)) chosen = rankHeadlines(all, keywords, now, max, 48, boost);
+  chosen = [...chosen].sort((a, b) => (b.published || 0) - (a.published || 0));
   return { block: headlinesBlock(chosen, label), items: chosen, label, failed: [...new Set(failed)] };
 }
